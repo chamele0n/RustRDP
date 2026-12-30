@@ -127,6 +127,47 @@ fn valid_screenshot_dib(format: ClipboardFormatId, data: &[u8]) -> bool {
     offset <= data.len() as u64 && stride <= (data.len() as u64 - offset) / u64::from(height)
 }
 
+// Make ordinary BGRX screenshots unambiguous to applications that interpret
+// the reserved fourth byte as alpha. Preserve formats with explicit alpha,
+// color profiles or nonstandard channel masks.
+fn opaque_screenshot_dib(format: ClipboardFormatId, data: &[u8]) -> Option<Vec<u8>> {
+    if !valid_screenshot_dib(format, data) || data[14] != 32 {
+        return None;
+    }
+    let field = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let header = field(0) as usize;
+    if field(32) != 0 || (header >= 108 && field(52) != 0) || (header == 124 && field(116) != 0) {
+        return None;
+    }
+    let mut offset = header;
+    if field(16) == 3 {
+        if [field(40), field(44), field(48)] != [0xff0000, 0xff00, 0xff] {
+            return None;
+        }
+        if header == 40 {
+            offset += 12;
+        }
+    }
+    let width = field(4) as usize;
+    let height = (field(8) as i32).unsigned_abs() as usize;
+    let stride = (width * 3).next_multiple_of(4);
+    let mut dib = vec![0; 40 + stride * height];
+    dib[..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..12].copy_from_slice(&data[4..12]);
+    dib[12] = 1;
+    dib[14] = 24;
+    dib[20..24].copy_from_slice(&((stride * height) as u32).to_le_bytes());
+    for (src, dst) in data[offset..]
+        .chunks_exact(width * 4)
+        .zip(dib[40..].chunks_exact_mut(stride))
+    {
+        for (pixel, out) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            out.copy_from_slice(&pixel[..3]);
+        }
+    }
+    Some(dib)
+}
+
 // PNG-only sources need a standard Windows bitmap for apps such as Paint.
 fn png_to_dib(data: &[u8]) -> Option<Vec<u8>> {
     use image::ImageDecoder;
@@ -280,7 +321,15 @@ impl_as_any!(DirectCliprdrBackend);
 
 impl DirectCliprdrBackend {
     fn write_remote_image(&self, format: ClipboardFormatId, data: &[u8]) {
+        let opaque = opaque_screenshot_dib(format, data);
+        let (format, data) = match opaque.as_deref() {
+            Some(bytes) => (ClipboardFormatId::CF_DIB, bytes),
+            None => (format, data),
+        };
         if write_os_clipboard_raw(format.value(), data) {
+            if let Ok(mut cached) = self.state.local_dib.lock() {
+                cached.take();
+            }
             self.state
                 .last_seq
                 .store(os_clipboard_sequence_number(), Ordering::Release);
@@ -1142,6 +1191,46 @@ fn write_os_clipboard_raw(_format: u32, _data: &[u8]) -> bool {
 }
 
 #[cfg(windows)]
+fn native_screenshot_bitmap(data: &[u8]) -> windows_sys::Win32::Graphics::Gdi::HBITMAP {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateDIBitmap, GetDC, ReleaseDC, BITMAPINFO, CBM_INIT, DIB_RGB_COLORS,
+    };
+    // Only hand GDI a fixed-size RGB header and rows whose bounds we checked.
+    if !valid_screenshot_dib(ClipboardFormatId::CF_DIB, data)
+        || data[0] != 40
+        || data[14] != 24
+        || data[16] != 0
+        || data[32..36] != [0; 4]
+    {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: BITMAPINFO is a plain C structure. CreateDIBitmap copies the
+    // padded rows synchronously and the caller owns the resulting HBITMAP.
+    unsafe {
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = 40;
+        info.bmiHeader.biWidth = i32::from_le_bytes(data[4..8].try_into().unwrap());
+        info.bmiHeader.biHeight = i32::from_le_bytes(data[8..12].try_into().unwrap());
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 24;
+        let dc = GetDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return std::ptr::null_mut();
+        }
+        let bitmap = CreateDIBitmap(
+            dc,
+            &info.bmiHeader,
+            CBM_INIT as u32,
+            data[40..].as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(std::ptr::null_mut(), dc);
+        bitmap
+    }
+}
+
+#[cfg(windows)]
 fn write_os_clipboard_raw(format: u32, data: &[u8]) -> bool {
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
@@ -1183,6 +1272,15 @@ fn write_os_clipboard_raw(format: u32, data: &[u8]) -> bool {
                 GlobalFree(hmem);
                 return false;
             }
+            // Offer a real CF_BITMAP as well for native Windows paste targets.
+            if format == ClipboardFormatId::CF_DIB.value() {
+                let bitmap = native_screenshot_bitmap(data);
+                if !bitmap.is_null()
+                    && SetClipboardData(ClipboardFormatId::CF_BITMAP.value(), bitmap).is_null()
+                {
+                    windows_sys::Win32::Graphics::Gdi::DeleteObject(bitmap);
+                }
+            }
             true
         })();
         CloseClipboard();
@@ -1193,6 +1291,27 @@ fn write_os_clipboard_raw(format: u32, data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_screenshot_preserves_bgr_and_pads_each_row() {
+        let mut dib = vec![0u8; 56];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 2;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib[40..].copy_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0, 0, 0, 255, 0, 255, 255, 255, 0]);
+        let id = ClipboardFormatId::CF_DIB;
+        let rgb = opaque_screenshot_dib(id, &dib).unwrap();
+        assert!(valid_screenshot_dib(id, &rgb));
+        assert_eq!(rgb[14], 24);
+        assert_eq!(
+            &rgb[40..],
+            &[255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 255, 255, 255, 0, 0]
+        );
+        assert!(opaque_screenshot_dib(id, &dib[..55]).is_none());
+        assert!(opaque_screenshot_dib(id, &rgb).is_none());
+    }
 
     #[test]
     fn serves_only_the_advertised_local_bitmap() {
